@@ -2,7 +2,7 @@
 // `he`: the only way agents read and write a workspace. Every command prints JSON.
 import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDb, upsert, update, insert, logActivity, TABLES, columns, findExisting } from './db.ts';
@@ -36,11 +36,13 @@ const { values: flags, positionals: pos } = parseArgs({
     case: { type: 'string' }, change: { type: 'string' }, trigger: { type: 'string' },
     kind: { type: 'string' }, phone: { type: 'string' },
     all: { type: 'boolean' }, help: { type: 'boolean' }, h: { type: 'boolean', short: 'h' },
+    brief: { type: 'boolean' }, fields: { type: 'string' }, orgs: { type: 'string' }, role: { type: 'string' }, extra: { type: 'string' }, 'no-url-check': { type: 'boolean' }, 'no-fetch': { type: 'boolean' },
     full: { type: 'boolean' }, opp: { type: 'string' }, app: { type: 'string' }, paper: { type: 'string' }, match: { type: 'string' }, loc: { type: 'string' }, since: { type: 'string' }, term: { type: 'string' }, location: { type: 'string' }, sites: { type: 'string' },
   },
 });
 
-const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
+// Pretty JSON for a person at a terminal; compact JSON when an agent or program reads it (about a third fewer tokens).
+const out = (v: unknown) => console.log(JSON.stringify(v, null, process.stdout.isTTY || process.env.HE_PRETTY ? 2 : undefined));
 class Handled extends Error {}
 // Throwing (instead of process.exit) lets open sockets close cleanly; main() turns it into exit code 1.
 const fail = (msg: string): never => { console.error(JSON.stringify({ error: msg })); throw new Handled(msg); };
@@ -361,7 +363,107 @@ async function main(): Promise<void> {
   const db = openDb(slug);
 
   switch (cmd) {
-    case 'status': return out(status(db, slug));
+    case 'status': {
+      if (!flags.brief) return out(status(db, slug));
+      const B = await import('./brief.ts');
+      return out(B.statusBrief(db, slug, { dry_run: isDryRun(db), never_list: neverList(db), rules_ok: Boolean((verifyRules() as Row).ok) }));
+    }
+
+    case 'brief': {
+      // One small read that replaces an agent's five start-up reads (status, profile, playbook, notes, details file).
+      const B = await import('./brief.ts');
+      return out(B.agentBrief(db, slug, sub ?? fail('he brief <agent> [--track job]'), String(flags.track ?? 'job'), { dry_run: isDryRun(db), never_list: neverList(db) }));
+    }
+
+    case 'scout': {
+      const W = await import('./sweep.ts');
+      const prof = db.prepare(`SELECT data FROM profiles WHERE track = 'job' ORDER BY version DESC LIMIT 1`).get() as Row | undefined;
+      const { config, file, created } = W.loadConfig(slug, prof ? JSON.parse(String(prof.data)) : null);
+      config.never_list = [...new Set([...config.never_list, ...neverList(db)])];
+      config.dream_list = [...new Set([...config.dream_list, ...dreamList(db)])];
+      let postings: (import('./sources.ts').Posting & { kind?: string; yc?: boolean })[] = [];
+      const errors: string[] = [];
+      if (sub === 'sweep') {
+        const S = await import('./sources.ts');
+        if (!flags['no-fetch']) {
+          const qs = config.queries.slice(0, Number(flags.max ?? config.queries.length));
+          for (const q of qs) {
+            try { postings.push(...S.jobspy({ term: q.term, location: q.location === 'Remote' ? 'India' : q.location, sites: config.jobspy_sites, hours: config.fetch_days * 24, ...(q.location === 'Remote' ? { term: `${q.term} remote` } : {}) })); } catch (e) { errors.push(`jobspy ${q.term}/${q.location}: ${(e as Error).message.slice(0, 120)}`); }
+          }
+          if (config.watchlist) {
+            const Co = await import('./companies.ts');
+            try { for (const r of await Co.sweepWatchlist(db, () => true)) postings.push(...r.matching); } catch (e) { errors.push(`watchlist: ${(e as Error).message.slice(0, 120)}`); }
+          }
+          if (config.remote_boards) {
+            for (const [name, fn] of [['hn', S.hnWhoIsHiring], ['remoteok', S.remoteok], ['himalayas', () => S.himalayas()]] as const) {
+              try { postings.push(...(await (fn as () => Promise<import('./sources.ts').Posting[]>)()).map((p) => ({ ...p, remote: true }))); } catch (e) { errors.push(`${name}: ${(e as Error).message.slice(0, 120)}`); }
+            }
+          }
+        }
+        if (flags.file) postings.push(...(JSON.parse(readFileSync(String(flags.file), 'utf8')) as typeof postings));
+      } else if (sub === 'ingest') {
+        // Gemini lane output (or any JSON list of listings): same checks as the sweep, plus the URL must still load.
+        const raw = JSON.parse(readFileSync(rest[0] ?? fail('he scout ingest <openings.json>'), 'utf8')) as Row[];
+        postings = raw.map((r) => ({ source: `gemini:${r.source ?? 'web'}`, company: String(r.company ?? ''), title: String(r.title ?? ''), url: String(r.url ?? ''), location: (r.location as string) ?? null, remote: Boolean(r.remote), posted_at: (r.posted_at as string) ?? null, description: (r.summary as string) ?? (r.description as string) ?? null, pay: (r.pay as string) ?? null, kind: (r.kind as string) ?? undefined, yc: Boolean(r.yc) }));
+      } else return fail('he scout sweep [--max <queries>] [--file extra.json] [--no-fetch] | he scout ingest <openings.json> [--no-url-check]');
+
+      const seen = new Set<string>();
+      const kept: Row[] = [];
+      const dropped: Record<string, number> = {};
+      const dropLog: Row[] = [];
+      for (const p of postings) {
+        if (!p.url || !p.title || !p.company) { dropped['missing url/title/company'] = (dropped['missing url/title/company'] ?? 0) + 1; continue; }
+        const key = p.url.split('?')[0].toLowerCase();
+        const k2 = `${p.company}|${p.title}`.toLowerCase();
+        if (seen.has(key) || seen.has(k2)) continue;
+        seen.add(key); seen.add(k2);
+        if (db.prepare('SELECT 1 FROM opportunities WHERE dedupe_key = ?').get(key) || db.prepare(`SELECT 1 FROM opportunities o JOIN organizations g ON g.id = o.organization_id WHERE lower(g.name) = lower(?) AND lower(o.title) = lower(?)`).get(p.company, p.title)) { dropped['already recorded'] = (dropped['already recorded'] ?? 0) + 1; continue; }
+        const v = W.judge(p, config);
+        if (!v.keep) { dropped[v.reason!.replace(/[:].*/, '')] = (dropped[v.reason!.replace(/[:].*/, '')] ?? 0) + 1; dropLog.push({ company: p.company, title: p.title, url: p.url, location: p.location, pay: p.pay ?? null, reason: v.reason }); continue; }
+        if (sub === 'ingest' && !flags['no-url-check']) {
+          try {
+            const r = await fetch(p.url, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'Mozilla/5.0' } });
+            if (r.status === 404 || r.status === 410) { dropped['url gone'] = (dropped['url gone'] ?? 0) + 1; dropLog.push({ company: p.company, title: p.title, url: p.url, reason: `url ${r.status}` }); continue; }
+            if (r.status >= 400) v.flags.push(`url ${r.status}: check by hand`);
+          } catch { v.flags.push('url did not load: check by hand'); }
+        }
+        kept.push({ p, v });
+      }
+      // Record survivors (stage found, full description stored) so the scout reads JDs with `he get opportunities <id>`.
+      const lines: string[] = [];
+      for (const { p, v } of kept as { p: typeof postings[number]; v: import('./sweep.ts').Verdict }[]) {
+        const org = upsert(db, 'organizations', prepare(db, 'organizations', { name: p.company, ...(p.company_domain ? { domain: p.company_domain } : {}), source_url: p.url }));
+        const opp = upsert(db, 'opportunities', prepare(db, 'opportunities', { track: 'job', kind: v.kind === 'internship' ? 'internship' : 'job', organization_id: org.id, title: p.title, url: p.url, source: p.source, location: p.location, remote: p.remote ? 1 : 0, pay_text: p.pay ?? null, posted_at: p.posted_at, description: p.description, stage: 'found', fit_reasons: JSON.stringify(v.flags) }));
+        lines.push(`${opp.id} | ${p.company} | ${p.title} | ${p.location ?? (p.remote ? 'remote' : '?')} | ${v.pay.max !== null ? `Rs ${v.pay.min}-${v.pay.max}/mo` : 'pay ?'} | ${v.flags.join(', ')}`);
+      }
+      logActivity(db, { agent: agent(), action: `scout.${sub}`, detail: { fetched: postings.length, kept: lines.length, dropped } });
+      // The full drop list goes to a file (zero tokens), so the person can audit what was skipped and why.
+      const dir = join(workspaceDir(slug), 'files', 'sweeps');
+      mkdirSync(dir, { recursive: true });
+      const logFile = join(dir, `${sub}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`);
+      writeFileSync(logFile, JSON.stringify({ kept: lines, dropped: dropLog, errors }, null, 2));
+      return out({ config: file, config_created: created, fetched: postings.length, kept: lines.length, dropped, errors: errors.slice(0, 5), drop_log: logFile, survivors: lines.slice(0, Number(flags.limit ?? 80)) });
+    }
+
+    case 'gemini': {
+      // Heavy public-web research on Gemini (Antigravity) instead of Claude. Blocking for minutes: run in the background.
+      const G = await import('./gemini.ts');
+      const W = await import('./sweep.ts');
+      const prof = db.prepare(`SELECT data FROM profiles WHERE track = 'job' ORDER BY version DESC LIMIT 1`).get() as Row | undefined;
+      const { config } = W.loadConfig(slug, prof ? JSON.parse(String(prof.data)) : null);
+      let lane;
+      if (sub === 'scout') lane = G.runLane(slug, 'scout', G.scoutBrief(config, prof ? JSON.parse(String(prof.data)) : null, config.gemini_scopes ?? G.DEFAULT_SCOUT_SCOPES, String(flags.extra ?? '')), 'openings.json');
+      else if (sub === 'people') lane = G.runLane(slug, 'people', G.peopleBrief(String(flags.orgs ?? fail('--orgs "A,B"')).split(',').map((s) => s.trim()).filter(Boolean)), 'people.json');
+      else if (sub === 'company') lane = G.runLane(slug, 'company', G.companyBrief(String(flags.org ?? fail('--org "<company>"')), String(flags.role ?? '')), 'company-notes.md');
+      else return fail('he gemini scout [--extra "..."] | he gemini people --orgs "A,B" | he gemini company --org "<name>" [--role "..."]');
+      if (flags['dry-run']) return out({ ...lane, ran: false });
+      const r = spawnSync(lane.cmd[0], lane.cmd.slice(1), { encoding: 'utf8', timeout: 45 * 60 * 1000 });
+      const body = r.status === 0 ? G.extractReply(r.stdout ?? '', sub !== 'company') : null;
+      if (body) writeFileSync(lane.output, body);
+      const ok = Boolean(body);
+      logActivity(db, { agent: agent(), action: `gemini.${sub}`, detail: { ok, output: lane.output } });
+      return out({ ok, output: lane.output, brief: lane.brief, next: ok && sub === 'scout' ? `he scout ingest ${lane.output} --ws ${slug}` : undefined, error: ok ? undefined : (r.stderr || r.stdout || '').slice(-600) });
+    }
 
     case 'upsert': {
       const table = sub ?? fail('he upsert <table> --json');
@@ -398,10 +500,14 @@ async function main(): Promise<void> {
     case 'get': {
       const table = sub ?? fail('he get <table> [--where col=val] [--limit n]');
       if (!/^[a-z_]+$/.test(table) || !columns(db, table).size) fail(`no table ${table}`);
-      if (rest[0]) return out(db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(Number(rest[0])) ?? null);
+      // --fields a,b,c keeps the output small (agents pay for every token they read).
+      const cols = columns(db, table);
+      const sel = flags.fields ? String(flags.fields).split(',').map((f) => f.trim()).filter((f) => cols.has(f)) : [];
+      const pick = sel.length ? sel.join(', ') : '*';
+      if (rest[0]) return out(db.prepare(`SELECT ${pick} FROM ${table} WHERE id = ?`).get(Number(rest[0])) ?? null);
       const w = whereClause();
       const order = flags.order && /^[a-z_]+( desc| asc)?$/i.test(String(flags.order)) ? String(flags.order) : 'id DESC';
-      return out(db.prepare(`SELECT * FROM ${table} ${w.sql} ORDER BY ${order} LIMIT ?`).all(...w.args, Number(flags.limit ?? 100)));
+      return out(db.prepare(`SELECT ${pick} FROM ${table} ${w.sql} ORDER BY ${order} LIMIT ?`).all(...w.args, Number(flags.limit ?? 100)));
     }
 
     case 'sql': {

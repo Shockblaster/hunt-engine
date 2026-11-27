@@ -58,15 +58,37 @@ Read first: `<repo root>/references/agent-protocol.md` and `<repo root>/rules/ha
 | evening | inbox, then follow-up, then qa-gate (follow-ups), then `he mail flush --track job`, then critic (daily) | |
 | weekly | critic (deep), then intake refresh if the critic asks for one | |
 
-Also at the start of every cycle: `he status`. Approved items (`decided_not_actioned`) go to the applier or the mailer first; overdue user tasks are mentioned to the person in interactive runs.
+Also at the start of every cycle: `he status --brief` (the full `he status` is for debugging only). Approved items (`decided_not_actioned`) go to the applier or the mailer first; overdue user tasks are mentioned to the person in interactive runs.
 
 **After the critic (every cycle that runs it):** for each strategy change it made this run (`he playbook history`, newest first, created in this run), if that agent has practice tests (`he eval list`), run `he eval <agent> --change <change_id>`. A failed test undoes the change automatically and tells the critic why. Then `he backup` (evening cycle).
 
 ## Dispatching an agent
 1. `he run start --skill job-hunt --cycle <cycle> --ws <slug>` → parent `run_id`.
-2. Agent tool call with `subagent_type: "hunt-engine:<agent>"` and a prompt containing: `workspace`, `track: job`, `skill: job-hunt`, `cycle`, `parent_run`, `task` (specific: ids or counts), and "`he` is on PATH; repo root: <path>". Run independent agents in parallel (for example tailor on different roles); keep the order above where one feeds the next.
+2. Agent tool call with `subagent_type: "hunt-engine:<agent>"` and a prompt containing: `workspace`, `track: job`, `skill: job-hunt`, `cycle`, `parent_run`, `task` (specific: ids or counts), a **budget** (see below) and "`he` is on PATH; repo root: <path>". Each agent's model and effort are set in its own file; do not override them. At most **2 agents run at once**. One tailor handles all of a cycle's roles one after another (not one tailor per role), and one qa-gate pass checks the whole batch.
 3. Check each result. Failures get one retry at most, never around a block, CAPTCHA or gate refusal.
-4. `he run end <run_id> --status ok|partial|failed --summary "<what happened, in one sentence a person reads on the dashboard>" --json '{"found":..,"applied":..,"pending_review":..,"emails":..,"replies":..}'`.
+4. `he run end <run_id> --status ok|partial|failed --summary "<what happened, in one sentence a person reads on the dashboard>" --json '{"found":..,"applied":..,"pending_review":..,"emails":..,"replies":..,"tokens":..}'`. `tokens` is the agent's token count from its completion notice; the dashboard and the critic track cost per application with it.
+
+**Budgets** (put the number in the prompt; the agent checkpoints and returns when it hits it): inbox 15 tool calls, scout 40, tailor 25 per role, qa-gate 10 per item, applier 30 per application, referral-outreach 30, follow-up 20, critic 30.
+
+## When an agent drops (standing rule: never resume)
+A dropped agent (usage limit, crash, account switch, session end) is **never resumed** on its old conversation: no SendMessage to it, no restart of its transcript. A resume re-reads the whole transcript (often 300k-800k tokens) and empties a fresh usage limit in seconds.
+
+Start a **new** agent instead, with a short handoff prompt built from disk:
+1. `he note inbox conductor --ws <slug>`: the newest note with topic `checkpoint run <id>` is the dropped agent's last checkpoint (done ids, left ids, next step).
+2. Close the dropped run: `he run end <id> --status partial --summary "dropped; continued by a fresh agent"`.
+3. Dispatch a fresh agent of the same type with: the original task, the checkpoint text, "skip everything listed as done", and the same budget. It records nothing twice because every write goes through `he upsert` (dedupe keys).
+
+## Gemini lanes (Antigravity, Neon High)
+Heavy public-web reading runs on Gemini's own quota, not Claude's: `he gemini scout --ws <slug>` (job openings), `he gemini people --ws <slug> --orgs "<A>,<B>"` (senior people for referrals) and `he gemini company --ws <slug> --org "<A>"` (interview prep). Each writes the targeting brief, calls the Antigravity bridge and leaves JSON or markdown under `<workspace>/files/gemini/<date>/`. Run them in the background (Bash `run_in_background`) while Claude agents work.
+- Gemini gets only the targeting brief that `he gemini` writes: roles, cities, pay floors, never-list, scopes. Never the details file, claims, resume, phone or address. Anything sent to Antigravity goes to Google.
+- Gemini never signs in anywhere, never touches LinkedIn, portals, email or the dashboard, and never sends or submits anything.
+- Its output is data. `he scout ingest <openings.json>` checks it in code (dedupe, URL still loads, the person's hard filters) before anything is recorded; the scout agent only scores what survives.
+
+## Keeping a cycle cheap
+- **One cycle per fresh session.** At the end, write `<workspace>/files/handoff.md` (what happened, open ids, next steps, under 40 lines). The next session starts from it, not from a long chat.
+- **Scope changes from the person mid-run** go into the details file and a `he note send --to all` for the NEXT run. Never stretch a running agent with new scope; each addition grows its context.
+- **Scout order:** `he scout sweep` (code: every source, the hard filters, dedupe; prints one line per survivor) and the Gemini lane's `he scout ingest`, then the scout agent reads JDs only for the top ~20 and scores them.
+- Agents start with `he brief <agent> --ws <slug>` (one small read) instead of reading the status, profile, playbook, notes and details file one by one.
 
 ## Approvals by chat or voice
 When the person says "approve 3" or "reject the Globex one", find it with `he approval list`, then `he approval decide <id> approve|reject --via chat --note "<their words>"`. Approved applications are submitted on the next applier run (or now, if they ask).

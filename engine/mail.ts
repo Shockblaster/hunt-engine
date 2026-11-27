@@ -187,7 +187,20 @@ export function ingest(db: DatabaseSync, mail: Inbound): { kind: 'reply' | 'boun
     const dom = emailSyntax(from).free ? null : normalizeDomain(from); // never match on gmail.com and other shared domains
     original = dom ? (db.prepare(`SELECT * FROM messages WHERE direction = 'out' AND status = 'sent' AND lower(to_address) LIKE ? ORDER BY id DESC LIMIT 1`).get(`%@${dom}`) as Row | undefined) : undefined;
   }
-  if (!original) return { kind: 'unmatched' };
+  if (!original) {
+    // Mail from application systems (Oracle, Workday, Greenhouse, LinkedIn, portals) never replies to one of our
+    // emails, so the matching above misses it. Keep it when it is about an application or comes from a job system
+    // with words that matter (interview, assessment, recruiter message...), so an invite is never thrown away.
+    const job = matchJobMail(db, mail, from);
+    if (!job) return { kind: 'unmatched' };
+    const jid = insert(db, 'messages', {
+      track: 'job', channel: 'email', direction: 'in', account: mail.account, organization_id: job.organization_id, opportunity_id: job.opportunity_id,
+      thread_key: job.application_id ? `application:${job.application_id}` : null, to_address: from, subject: mail.subject, body: mail.text.slice(0, 20000),
+      status: 'received', external_id: mail.messageId, in_reply_to: mail.inReplyTo, sent_at: mail.date,
+    });
+    logActivity(db, { agent: 'inbox', action: 'job_mail.received', ref_table: 'messages', ref_id: jid, external: true, detail: { from, subject: mail.subject, why: job.why } });
+    return { kind: 'reply', message_id: jid };
+  }
 
   const id = insert(db, 'messages', {
     track: original.track, channel: 'email', direction: 'in', account: mail.account, person_id: original.person_id, organization_id: original.organization_id,
@@ -200,6 +213,32 @@ export function ingest(db: DatabaseSync, mail: Inbound): { kind: 'reply' | 'boun
   if (original.opportunity_id) db.prepare(`UPDATE opportunities SET stage = 'replied', updated_at = datetime('now') WHERE id = ? AND stage IN ('found','shortlisted','preparing','pending_review','applied','contacted')`).run(Number(original.opportunity_id));
   logActivity(db, { agent: 'inbox', action: 'reply.received', ref_table: 'messages', ref_id: id, external: true, detail: { from, subject: mail.subject } });
   return { kind: 'reply', message_id: id, original_id: Number(original.id) };
+}
+
+const JOB_SYSTEMS = /oraclecloud|taleo|myworkday|workday|greenhouse|lever\.co|ashbyhq|smartrecruiters|icims|successfactors|jobvite|recruitee|workable|hirist|linkedin\.com|naukri|wellfound|angel\.co|internshala|workatastartup|ycombinator|instahyre|cutshort|iimjobs|foundit|indeed/i;
+const MATTERS = /interview|assessment|online test|coding test|case study|shortlist|next step|offer letter|\boffer\b|invit|schedul|recruiter|sent you a message|message from|regret|unfortunately|not (?:be )?moving forward|not been selected|application (?:status|update|received)|thank you for (?:applying|your interest|your application)|received your application|under review/i;
+const ALERTS = /jobs? (?:you may|for you|alert|recommend)|recommended jobs|new jobs|similar jobs|is hiring|top jobs|jobs matching|apply now to|people also viewed|weekly digest|newsletter/i;
+
+// Links job-system mail to an application (by company domain or name) or keeps it unlinked when it clearly matters.
+export function matchJobMail(db: DatabaseSync, mail: Inbound, from: string): { organization_id: number | null; opportunity_id: number | null; application_id: number | null; why: string } | null {
+  const head = `${mail.subject}\n${mail.fromName ?? ''}\n${mail.text.slice(0, 3000)}`;
+  const system = JOB_SYSTEMS.test(`${from} ${mail.fromName ?? ''}`);
+  const dom = emailSyntax(from).free ? null : normalizeDomain(from);
+  const apps = db.prepare(`SELECT a.id AS application_id, o.id AS opportunity_id, g.id AS organization_id, g.name, g.domain FROM applications a
+    JOIN opportunities o ON o.id = a.opportunity_id LEFT JOIN organizations g ON g.id = o.organization_id
+    WHERE a.status IN ('submitted','approved','pending_review') ORDER BY a.id DESC`).all() as Row[];
+  for (const a of apps) {
+    const d = String(a.domain ?? '').toLowerCase();
+    const byDomain = Boolean(dom && d && (dom === d || dom.endsWith(`.${d}`)));
+    // First distinctive word of the company name (e.g. "JPMorgan" from "JPMorgan Chase"), at least 4 letters.
+    const word = String(a.name ?? '').split(/[\s(),.]+/).find((w) => w.length >= 4 && !/^(the|private|limited|ltd|pvt|india|services|group)$/i.test(w));
+    const byName = Boolean(word && new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(head));
+    if (byDomain || (byName && (system || MATTERS.test(head)))) {
+      return { organization_id: Number(a.organization_id) || null, opportunity_id: Number(a.opportunity_id), application_id: Number(a.application_id), why: byDomain ? 'company domain' : `names ${word}` };
+    }
+  }
+  if (system && MATTERS.test(head) && !ALERTS.test(mail.subject)) return { organization_id: null, opportunity_id: null, application_id: null, why: 'job system, words that matter' };
+  return null;
 }
 
 export function cancelFollowUps(db: DatabaseSync, messageId: number, why: string): void {

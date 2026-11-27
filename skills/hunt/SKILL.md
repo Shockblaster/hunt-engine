@@ -9,7 +9,7 @@ Small tasks around the three hunts. The CLI is `he` (repo root from `he repo`); 
 
 | They say | Do |
 |---|---|
-| "how's it going", "status" | `he status`; two to four plain lines: what went out, replies, what waits for them. Link http://127.0.0.1:3010 |
+| "how's it going", "status" | `he status --brief`; two to four plain lines: what went out, replies, what waits for them. Link http://127.0.0.1:3010 |
 | "open the dashboard" | `he dashboard` (add `lan` to view from a phone on the same Wi-Fi; then give them the laptop's local IP with port 3010) |
 | "approve 3", "reject the Globex one" | `he approval list`; match their words to one item (ask if two match); `he approval decide <id> approve|reject --via chat --note "<their words>"` |
 | "undo that strategy change" | `he playbook history`; `he playbook revert <change_id> --via chat` |
@@ -21,6 +21,12 @@ Small tasks around the three hunts. The CLI is `he` (repo root from `he repo`); 
 | "export the leads" | `he export leads --campaign "<name>" --min 0.7`; give the file path |
 | "I updated my resume" | ask for the .docx path (or use the profile's `resume_master_path`), `he resume import <path>`, and tell them in plain words what changed (added, removed, edited lines) |
 | "stop contacting X" | `he suppress add email|domain|phone <value> --reason "asked by the person"` |
+
+## Usage rules (all hunt skills)
+- **Never resume a dropped agent** (usage limit, crash, account switch): a resume re-reads its whole transcript and empties the limit in seconds. Start a fresh agent from its last `checkpoint run <id>` note (`he note inbox conductor`), as described in the job-hunt skill's "When an agent drops".
+- At most 2 agents at once; each agent's model and effort come from its own file; every prompt carries a tool-call budget.
+- Use `he status --brief`, not `he status`. Agents start with `he brief <agent>`.
+- One cycle per fresh session, ending with `<workspace>/files/handoff.md`.
 
 ## Rules
 - The person approves; agents prepare. Never approve on their behalf, never bypass the gate.

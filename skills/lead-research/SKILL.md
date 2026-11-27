@@ -38,6 +38,12 @@ Read first: `<repo root>/references/agent-protocol.md` and `<repo root>/rules/ha
 3. Read each agent's result. If it failed, record why and decide whether to retry once or leave it for the next cycle. Never retry around a CAPTCHA or a block.
 4. `he run end <run_id> --status ok|partial|failed --summary "<plain sentence: what got done, what the client needs to know>"`.
 
+## Usage rules (all hunt skills)
+- **Never resume a dropped agent** (usage limit, crash, account switch): a resume re-reads its whole transcript and empties the limit in seconds. Start a fresh agent from its last `checkpoint run <id>` note (`he note inbox conductor`), as described in the job-hunt skill's "When an agent drops".
+- At most 2 agents at once; each agent's model and effort come from its own file; every prompt carries a tool-call budget.
+- Use `he status --brief`, not `he status`. Agents start with `he brief <agent>`.
+- One cycle per fresh session, ending with `<workspace>/files/handoff.md`.
+
 ## Talking to the person (interactive)
 Short and plain. Lead with numbers that matter (verified and small-practice listing-checked leads per city, kept as two numbers; gaps), then anything only they can decide. Point to the dashboard's Leads page. For an export, give the CSV path. Never paste large tables of personal data into chat.
 

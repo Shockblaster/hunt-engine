@@ -23,7 +23,7 @@ Read first: `<repo root>/references/agent-protocol.md` and `<repo root>/rules/ha
 | 7 | `hunt-engine:deal-actionables` | next steps, proposals, onboarding, lost reasons |
 
 ## Arguments
-`cycle=setup|morning|inbox|evening|weekly|manual`, `workspace=<slug>`, `headless=true`. Interactive with no arguments: `he status`, summarise in two lines, suggest the next step.
+`cycle=setup|morning|inbox|evening|weekly|manual`, `workspace=<slug>`, `headless=true`. Interactive with no arguments: `he status --brief`, summarise in two lines, suggest the next step.
 
 ## Setup (interactive, once)
 1. `he ws create <slug> --name "<Person or studio>" --track freelance` or `he ws use`.
@@ -43,6 +43,12 @@ Read first: `<repo root>/references/agent-protocol.md` and `<repo root>/rules/ha
 **After the critic (every cycle that runs it):** for each strategy change it made this run (`he playbook history`, newest first, created in this run), if that agent has practice tests (`he eval list`), run `he eval <agent> --change <change_id>`. A failed test undoes the change automatically and tells the critic why. Then `he backup` (evening cycle).
 
 Dispatch the same way as the other skills: `he run start --skill freelance-hunt ...`, Agent tool with `subagent_type: "hunt-engine:<agent>"` and a prompt carrying `workspace`, `track: freelance`, `skill`, `cycle`, `parent_run`, a specific `task`, and the repo root; `he run end` with a one-line summary a person can read.
+
+## Usage rules (all hunt skills)
+- **Never resume a dropped agent** (usage limit, crash, account switch): a resume re-reads its whole transcript and empties the limit in seconds. Start a fresh agent from its last `checkpoint run <id>` note (`he note inbox conductor`), as described in the job-hunt skill's "When an agent drops".
+- At most 2 agents at once; each agent's model and effort come from its own file; every prompt carries a tool-call budget.
+- Use `he status --brief`, not `he status`. Agents start with `he brief <agent>`.
+- One cycle per fresh session, ending with `<workspace>/files/handoff.md`.
 
 ## Talking to the person
 Lead with replies and calls, then what went out, then what needs them (WhatsApp messages to send, calls to make, proposals to review). Each phone task should be doable in under a minute: number, message, image.

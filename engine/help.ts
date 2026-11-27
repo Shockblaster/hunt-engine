@@ -3,7 +3,10 @@
 // start a server, write an export, send mail or change a record.
 export const USAGE: Record<string, string[]> = {
   ws: ['he ws list', 'he ws create <slug> --name "<Person>" [--track job,freelance,lead]', 'he ws use <slug>', 'he ws tracks <slug> [job,freelance,lead]', 'he ws dry-run on|off|status [--ws <slug>]'],
-  status: ['he status [--ws <slug>]'],
+  status: ['he status --brief [--ws <slug>]   (small: what agents and the conductor use)', 'he status [--ws <slug>]   (full, for debugging)'],
+  brief: ['he brief <agent> [--track job|freelance|lead] [--ws <slug>]   (an agent\'s one start-up read)'],
+  scout: ['he scout sweep [--max <queries>] [--file extra.json] [--no-fetch] [--limit n]   (all sources + hard filters in code; records survivors)', 'he scout ingest <openings.json> [--no-url-check]   (check a Gemini lane\'s output, record survivors)'],
+  gemini: ['he gemini scout [--extra "..."] [--dry-run]', 'he gemini people --orgs "A,B" [--dry-run]', 'he gemini company --org "<name>" [--role "..."] [--dry-run]   (Antigravity lanes; run in the background)'],
   rules: ['he rules verify', 'he rules seal   (the person, in their own terminal)', 'he rules limits'],
   doctor: ['he doctor [--ws <slug>]'],
   upgrade: ['he upgrade'],
@@ -17,7 +20,7 @@ export const USAGE: Record<string, string[]> = {
   score: ['he score --opp <id> --json \'{"dimensions":{...}}\'', 'he score --json \'{"track":"job","dimensions":{...}}\'   (only computes)'],
   upsert: ['he upsert <table> --json \'{...}\' | --file rows.json'],
   update: ['he update <table> <id> --json \'{...}\''],
-  get: ['he get <table> [--where col=value]... [--order col] [--limit n]'],
+  get: ['he get <table> [<id>] [--fields a,b,c] [--where col=value]... [--order col] [--limit n]'],
   sql: ['he sql "<select ...>"   (read-only)'],
   log: ['he log <action> [--ref table:id] [--json \'{...}\']'],
   run: ['he run start --skill <skill> --cycle <cycle> [<parent_run_id>]', 'he run end <id> --status ok|partial|failed --summary "..." [--json \'{...}\']'],
